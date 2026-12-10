@@ -708,7 +708,7 @@ def _fetch_one(driver, release, run_dir, cookies, user_agent):
     return final
 
 
-def download(run_dir=None):
+def download(run_dir=None, on_download=None):
     """Find the releases that still need processing and download their PDFs.
 
     Returns
@@ -718,6 +718,10 @@ def download(run_dir=None):
      'items':   [{'release': {...}, 'pdf_path': str | None, 'error': str | None}],
                  oldest first; empty when status == 'no_new_data'
      'pending': ['December 2026', ...]}   rows whose results are not out yet
+
+    on_download(item) is called right after each download (item also carries
+    'index' and 'total'), so the caller can start processing the PDF while the
+    next one is fetched.
     """
     if run_dir is None:
         run_dir = os.path.join(config.DOWNLOAD_DIR,
@@ -770,7 +774,8 @@ def download(run_dir=None):
                     f"{todo[0]['label']} .. {todo[-1]['label']}")
 
         for n, release in enumerate(todo, start=1):
-            item = {'release': release, 'pdf_path': None, 'error': None}
+            item = {'release': release, 'pdf_path': None, 'error': None,
+                    'index': n, 'total': len(todo)}
             logger.info(f"[{n}/{len(todo)}] {release['label']} -> {release['url']}")
             try:
                 item['pdf_path'] = _fetch_one(driver, release, run_dir, cookies, user_agent)
@@ -780,6 +785,11 @@ def download(run_dir=None):
                 item['error'] = f"download failed: {exc}"
                 logger.error(f"{release['label']}: {item['error']}")
             result['items'].append(item)
+            if on_download is not None:
+                try:
+                    on_download(item)
+                except Exception as exc:
+                    logger.error(f"{release['label']}: hand-off for processing failed: {exc}")
             if n < len(todo):
                 _pause(config.BULK_DOWNLOAD_DELAY)
         return result

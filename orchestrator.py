@@ -2,7 +2,8 @@
 orchestrator.py - run the SMP quarterly pipeline.
 
     1. scraper.download()              PDFs still to process, or "no new data"
-    2. extractor.extract()             in parallel when there are several PDFs
+    2. extractor.extract()             in worker processes, started as each PDF
+                                       arrives (downloads and extraction overlap)
     3. file_generator.generate_files() DATA + META + ZIP per release
     4. scraper.mark_processed()        record the release in state.json
     5. file_generator.refresh_latest() output/latest = this run's files
@@ -73,57 +74,68 @@ def main():
     try:
         logger.info(f"=== SMP quarterly pipeline started (run {run_stamp}) ===")
 
-        # ── Step 1: download ────────────────────────────────────────────────
-        logger.info("Step 1: Checking the site for releases to process...")
-        result = scraper.download(os.path.join(config.DOWNLOAD_DIR, run_stamp))
-        newest = result['newest']
-
-        if result['status'] == 'no_new_data':
-            prev = scraper.load_state()['processed'].get(newest['key'], {})
-            logger.info(f"NO NEW DATA - last available data was for {newest['label']}"
-                        + (f" (processed on {prev['processed_at']})" if prev else ''))
-            for p in result['pending']:
-                logger.info(f"Awaiting results for: {p}")
-            logger.info("=== SMP quarterly pipeline finished: nothing to do ===")
-            return 0
-
-        items = result['items']
+        # ── Steps 1-4 as one stream ──────────────────────────────────────────
+        # Each PDF goes to an extraction worker the moment it is downloaded,
+        # while the browser fetches the next one.  Files and state.json are
+        # written here, in the main process, as each extraction finishes.
         done, failed = [], []
+        pool, futures = None, {}
 
         def fail(item, exc):
             logger.error(f"{item['release']['label']}: FAILED - {exc}")
             scraper.mark_failed(item['release'], exc)
             failed.append((item['release'], str(exc)))
 
-        ready = []
-        for item in items:
-            if item['pdf_path']:
-                ready.append(item)
-            else:
-                fail(item, item['error'] or 'download failed')
+        def finish(future):
+            item = futures.pop(future)
+            try:
+                done.append(_finish_release(item, future.result(), run_stamp))
+            except Exception as exc:
+                fail(item, exc)
 
-        # ── Steps 2-4: extract (parallel) -> files + state (main process) ───
-        workers = max(1, min(config.BULK_MAX_WORKERS, len(ready)))
-        logger.info(f"Step 2-4: Extracting {len(ready)} PDF(s) with {workers} worker(s)...")
-        if workers == 1:
-            for item in ready:
-                try:
-                    done.append(_finish_release(item, _extract_worker(item['pdf_path']),
-                                                run_stamp))
-                except Exception as exc:
-                    fail(item, exc)
-        else:
-            with ProcessPoolExecutor(max_workers=workers,
-                                     initializer=_setup_logging) as pool:
-                futures = {pool.submit(_extract_worker, it['pdf_path']): it for it in ready}
-                for n, future in enumerate(as_completed(futures), start=1):
-                    item = futures[future]
-                    try:
-                        done.append(_finish_release(item, future.result(), run_stamp))
-                    except Exception as exc:
-                        fail(item, exc)
-                    if n % 10 == 0:
-                        logger.info(f"Progress: {n}/{len(ready)} PDF(s) handled")
+        def collect_finished():
+            for future in [f for f in futures if f.done()]:
+                finish(future)
+
+        def on_download(item):
+            nonlocal pool
+            collect_finished()
+            if not item['pdf_path']:
+                fail(item, item['error'] or 'download failed')
+                return
+            if pool is None:
+                workers = max(1, min(config.BULK_MAX_WORKERS, item['total']))
+                logger.info(f"Extraction runs alongside the downloads "
+                            f"({workers} worker process(es))")
+                pool = ProcessPoolExecutor(max_workers=workers,
+                                           initializer=_setup_logging)
+            futures[pool.submit(_extract_worker, item['pdf_path'])] = item
+
+        logger.info("Step 1: Checking the site for releases to process...")
+        try:
+            result = scraper.download(os.path.join(config.DOWNLOAD_DIR, run_stamp),
+                                      on_download=on_download)
+            newest = result['newest']
+
+            if result['status'] == 'no_new_data':
+                prev = scraper.load_state()['processed'].get(newest['key'], {})
+                logger.info(f"NO NEW DATA - last available data was for {newest['label']}"
+                            + (f" (processed on {prev['processed_at']})" if prev else ''))
+                for p in result['pending']:
+                    logger.info(f"Awaiting results for: {p}")
+                logger.info("=== SMP quarterly pipeline finished: nothing to do ===")
+                return 0
+
+            if futures:
+                logger.info(f"Downloads finished - waiting for {len(futures)} "
+                            f"extraction(s) still running")
+        finally:
+            # every PDF that was downloaded is processed, even if the scraper
+            # stopped half way
+            for future in as_completed(list(futures)):
+                finish(future)
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
 
         # ── Step 5: latest ──────────────────────────────────────────────────
         done.sort(key=lambda d: d['release']['key'])

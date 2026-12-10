@@ -91,7 +91,7 @@ One row per column code. Static fields come from `config.META_STATIC`; `LAST_REL
 | `TARGET_RELEASE` | `None` | `'YYYY-MM'` to process one specific release. Overrides `BULK_MODE`. |
 | `SKIP_IF_PROCESSED` | `True` | Skip releases already in `state.json`. Set `False` to force a re-run. |
 | `MAX_FAILED_ATTEMPTS` | `2` | A failing release is retried on later runs until it has failed this many times. |
-| `BULK_MAX_WORKERS` | `4` | Worker processes for PDF extraction when a run has several PDFs. |
+| `BULK_MAX_WORKERS` | `4` | Worker processes for PDF extraction; they run while the downloads continue. |
 | `BULK_DOWNLOAD_DELAY` | `(1.0, 2.5)` | Random pause in seconds between two downloads. |
 | `OCR_FALLBACK_ENABLED` | `True` | Use OCR when the PDF text layer cannot be read. |
 | `OCR_DPI` | `300` | Render resolution for OCR. |
@@ -150,7 +150,7 @@ main.py -> orchestrator.main()
              |     _select_releases()               bulk / newest / target, minus state.json
              |     _fetch_one() per release         click -> direct navigation -> requests
              |
-             |-- extractor.extract(pdf)             parallel workers when several PDFs
+             |-- extractor.extract(pdf)             worker processes, started as each PDF lands
              |     question -> tables after it -> columns by x-position -> quarters
              |     fallbacks: keyword match, table title, OCR
              |
@@ -158,6 +158,8 @@ main.py -> orchestrator.main()
              |-- scraper.mark_processed() / mark_failed()
              `-- file_generator.refresh_latest()
 ```
+
+**Download and extraction overlap.** Each PDF is handed to an extraction worker process the moment it is saved, while the browser goes on to the next download. Output files and `state.json` are written by the main process as each extraction finishes, so a bulk run never waits for all downloads before processing starts, and an interrupted run keeps everything finished so far. If the scraper stops part way, every PDF already downloaded is still processed.
 
 **Scraper.** Chrome is driven through `undetected-chromedriver` with `selenium-stealth`, with random pauses, scrolling and real mouse movement before each click. Releases are read from the page HTML rather than from fixed selectors. Rows that have a Questions link but no Results link yet are reported as "awaiting results". Releases from 2022 and earlier are hidden behind a "Show More" control, which the scraper clicks before clicking their links.
 
